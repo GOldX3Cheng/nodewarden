@@ -48,23 +48,62 @@ jobs:
         if: steps.sync.outputs.has_new_commits == 'true' || github.event_name == 'workflow_dispatch'
         run: npm ci
 
-      - name: Build frontend assets
+      - name: Verify Wrangler secrets-file support
         if: steps.sync.outputs.has_new_commits == 'true' || github.event_name == 'workflow_dispatch'
-        run: npm run build
+        run: |
+          set -euo pipefail
+          npx wrangler deploy --help 2>&1 | node -e "const fs = require('node:fs'); const help = fs.readFileSync(0, 'utf8'); if (!help.includes('--secrets-file')) throw new Error('Locked Wrangler does not support --secrets-file'); console.log('Wrangler --secrets-file support confirmed');"
 
+      # 在仓库根目录生成临时配置，保持 main/build/assets 的相对路径不变。
+      - name: Prepare deployment configuration and secrets
+        if: steps.sync.outputs.has_new_commits == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const databaseId = process.env.D1_DATABASE_ID || "";
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(databaseId)) {
+            throw new Error("D1_DATABASE_ID must be a canonical UUID");
+          }
+          const jwtSecret = process.env.JWT_SECRET || "";
+          if (!jwtSecret) {
+            throw new Error("JWT_SECRET must not be empty");
+          }
+
+          const source = fs.readFileSync("wrangler.toml", "utf8");
+          if (/^keep_vars\s*=/m.test(source)) {
+            throw new Error("wrangler.toml already defines keep_vars; refusing to duplicate it");
+          }
+          const marker = 'database_name = "nodewarden-db"';
+          const sections = source.split(/(?=^\[)/m);
+          const d1Sections = sections.filter((section) => section.startsWith("[[d1_databases]]") && section.includes(marker));
+          if (d1Sections.length !== 1) {
+            throw new Error("Expected exactly one nodewarden-db D1 binding");
+          }
+          if (/^database_id\s*=/m.test(d1Sections[0])) {
+            throw new Error("Target D1 binding already defines database_id; refusing to duplicate it");
+          }
+          const config = source.replace(d1Sections[0], d1Sections[0].replace(marker, `${marker}\ndatabase_id = "${databaseId}"`));
+          fs.writeFileSync("wrangler.deploy.toml", `keep_vars = true\n\n${config}`, { mode: 0o600 });
+
+          const secretsPath = path.join(process.env.RUNNER_TEMP, "nodewarden.secrets.json");
+          fs.writeFileSync(secretsPath, JSON.stringify({ JWT_SECRET: jwtSecret }), { mode: 0o600 });
+          NODE
+
+      # custom build 会执行 npm run build；secrets 与代码在同一部署版本上传。
       - name: Deploy to Cloudflare Workers
         if: steps.sync.outputs.has_new_commits == 'true' || github.event_name == 'workflow_dispatch'
-        run: npx wrangler deploy
+        run: npx wrangler deploy --config wrangler.deploy.toml --secrets-file "$RUNNER_TEMP/nodewarden.secrets.json"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
 
-      # 上游 wrangler.toml 未声明 JWT_SECRET，wrangler deploy 会清除线上该 secret，
-      # 部署后必须重设，否则所有客户端 JWT 失效需重新登录。
-      - name: Restore JWT_SECRET
-        if: steps.sync.outputs.has_new_commits == 'true' || github.event_name == 'workflow_dispatch'
-        run: echo "$JWT_SECRET" | npx wrangler secret put JWT_SECRET
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+      - name: Clean up temporary deployment files
+        if: always()
+        run: rm -f wrangler.deploy.toml "$RUNNER_TEMP/nodewarden.secrets.json"
